@@ -1,5 +1,4 @@
 import { ethers } from "ethers";
-import { createInterface } from "readline";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -12,6 +11,8 @@ const WETH = "0x4e52503965FDbbfe800b3D4033417a21e8F819d9";
 const NUSD = "0xb0479dfcbCD197447f0d1B1e68Db9D0EBfF9e231";
 const pairSymbol = "WETH_NUSD";
 
+
+// ─── Auth ────────────────────────────────────────────────────────────────────
 
 async function authenticateWallet(wallet) {
   const msgRes = await fetch(`${API_BASE_URL}/api/auth/nonce?address=${wallet.address}`);
@@ -28,11 +29,12 @@ async function authenticateWallet(wallet) {
 }
 
 
+// ─── ERC-20 Approve ──────────────────────────────────────────────────────────
+
 const erc20Abi = [
   "function approve(address spender,uint256 amount) external returns (bool)",
   "function allowance(address owner, address spender) external view returns (uint256)"
 ];
-
 
 async function approve(token, signer) {
   const t = new ethers.Contract(token, erc20Abi, signer);
@@ -44,10 +46,31 @@ async function approve(token, signer) {
 }
 
 
-// ✅ /api/trades se txHash fetch karo — orderPlacedAt ke baad ki latest trade
+// ─── Orderbook: fetch best bid quantity ──────────────────────────────────────
+// bids[0] = highest bid → [price, quantity]
+// We only need quantity for the market sell — price is ignored (market order fills at best available)
+
+async function getBestBidQuantity() {
+  const res  = await fetch(`${API_BASE_URL}/api/orderbook/${pairSymbol}`);
+  const data = await res.json();
+
+  if (!data.success || !data.data?.bids?.length) {
+    console.log("⚠️  No bids found in orderbook.");
+    return null;
+  }
+
+  const [price, quantity] = data.data.bids[0];
+  console.log(`\n📖 Orderbook best bid  →  price: ${price}  |  quantity: ${quantity}`);
+  console.log(`🎯 Will SELL ${quantity} WETH as MARKET order (IOC) — fills against that bid instantly`);
+  return quantity;
+}
+
+
+// ─── Poll /api/trades for txHash ─────────────────────────────────────────────
+
 async function waitForTxHashFromTrades(token, side, orderPlacedAt, label = "Order") {
   console.log(`\n⏳ Polling /api/trades for ${label} txHash (side: ${side})...`);
-  const maxAttempts = 30; // 30 * 2s = 60 sec max
+  const maxAttempts = 30; // 30 × 2 s = 60 s max
 
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise(r => setTimeout(r, 2000));
@@ -55,24 +78,25 @@ async function waitForTxHashFromTrades(token, side, orderPlacedAt, label = "Orde
     const res = await fetch(`${API_BASE_URL}/api/trades?page=1&limit=50`, {
       headers: { Authorization: `Bearer ${token}` }
     });
-    const data = await res.json();
+    const data   = await res.json();
     const trades = data.data || [];
 
-    // orderPlacedAt ke baad ki matching side trade dhundo
     const matchedTrade = trades.find(t =>
-      t.side === side &&
-      t.pairSymbol === pairSymbol &&
+      t.side        === side &&
+      t.pairSymbol  === pairSymbol &&
       new Date(t.executedAt) >= new Date(orderPlacedAt)
     );
 
-    console.log(`  [${i + 1}] trades fetched: ${trades.length} | matched: ${!!matchedTrade} | txHash: ${matchedTrade?.txHash ?? "null"}`);
+    console.log(
+      `  [${i + 1}] trades fetched: ${trades.length} | matched: ${!!matchedTrade} | txHash: ${matchedTrade?.txHash ?? "null"}`
+    );
 
     if (matchedTrade?.txHash) {
       console.log(`✅ ${label} txHash: ${matchedTrade.txHash}`);
-      console.log(`   tradeNumber: ${matchedTrade.tradeNumber}`);
-      console.log(`   price: ${matchedTrade.price}`);
-      console.log(`   quantity: ${matchedTrade.quantity}`);
-      console.log(`   executedAt: ${matchedTrade.executedAt}`);
+      console.log(`   tradeNumber : ${matchedTrade.tradeNumber}`);
+      console.log(`   price       : ${matchedTrade.price}`);
+      console.log(`   quantity    : ${matchedTrade.quantity}`);
+      console.log(`   executedAt  : ${matchedTrade.executedAt}`);
       return matchedTrade.txHash;
     }
   }
@@ -82,151 +106,106 @@ async function waitForTxHashFromTrades(token, side, orderPlacedAt, label = "Orde
 }
 
 
-async function submitMarketOrder(wallet, token, sideString, quantityStr) {
-  const isBuy = sideString === "buy";
-  const quantityNum = parseFloat(quantityStr) || (isBuy ? 10 : 0.01);
-  const amountToSpend = Math.floor(quantityNum * 1e8).toString();
-  const isAmountInQuote = isBuy;
-  const sideNum = isBuy ? 0 : 1;
-  const quantityString = quantityNum.toString();
+// ─── Submit MARKET SELL (same as old working script) ─────────────────────────
+// orderType: 0 (market)  |  timeInForce: 2 / "IOC"
+// This is the exact payload shape that returned a txHash in the old script.
 
-  const currentNonce = Date.now();
+async function submitMarketSell(wallet, token, quantityStr) {
+  const quantityNum   = parseFloat(quantityStr);
+  const amountRaw     = Math.floor(quantityNum * 1e8).toString(); // base token, 8 decimals
+  const currentNonce  = Date.now();
 
   const libOrder = {
-    userAddress: wallet.address,
-    baseToken: WETH,
-    quoteToken: NUSD,
-    amount: amountToSpend,
-    isAmountInQuote,
-    nonce: currentNonce,
-    orderType: 0,
-    side: sideNum,
-    limitPrice: "0",
-    stopPrice: "0",
-    timeInForce: 2,
-    cancelAfter: "0",
-    balanceSnapshot: "0",
+    userAddress      : wallet.address,
+    baseToken        : WETH,
+    quoteToken       : NUSD,
+    amount           : amountRaw,
+    isAmountInQuote  : false,   // selling base (WETH)
+    nonce            : currentNonce,
+    orderType        : 0,       // 0 = market  ← KEY FIX
+    side             : 0,       // 1 = sell
+    limitPrice       : "0",
+    stopPrice        : "0",
+    timeInForce      : 2,       // 2 = IOC     ← KEY FIX
+    cancelAfter      : "0",
+    balanceSnapshot  : "0",
     allowanceSnapshot: "0"
   };
 
   const provider = new ethers.JsonRpcProvider(RPC_URL);
-  const contract = new ethers.Contract(
+  const contract  = new ethers.Contract(
     CONTRACT_ADDRESS,
     ["function getOrderHash(tuple(address userAddress,address baseToken,address quoteToken,uint64 amount,bool isAmountInQuote,uint128 nonce,uint8 orderType,uint8 side,uint64 limitPrice,uint64 stopPrice,uint8 timeInForce,uint64 cancelAfter,bytes walletSignature,uint64 balanceSnapshot,uint64 allowanceSnapshot) order) view returns (bytes32)"],
     provider
   );
 
-  const orderForHash = { ...libOrder, walletSignature: "0x" };
-  const orderHash = await contract.getOrderHash(orderForHash);
-  const personalSignature = await wallet.signMessage(ethers.getBytes(orderHash));
+  const orderForHash       = { ...libOrder, walletSignature: "0x" };
+  const orderHash          = await contract.getOrderHash(orderForHash);
+  const personalSignature  = await wallet.signMessage(ethers.getBytes(orderHash));
   libOrder.walletSignature = personalSignature;
 
   const payload = {
     pairSymbol,
-    side: sideString,
-    type: "market",
-    quantity: quantityString,
-    stopPrice: "0",
-    timeInForce: "IOC",
-    signature: personalSignature,
+    side        : "sell",
+    type        : "market",       // ← market, not limit
+    quantity    : quantityNum.toString(),
+    stopPrice   : "0",
+    timeInForce : "IOC",          // ← IOC, not GTC
+    signature   : personalSignature,
     signingScheme: "personal-v1",
-    nonce: currentNonce,
+    nonce       : currentNonce,
     libOrder
   };
 
-  console.log(`\n📤 MARKET ${sideString.toUpperCase()} ORDER PAYLOAD:`);
+  console.log(`\n📤 MARKET SELL ORDER PAYLOAD:`);
   console.log(JSON.stringify(payload, null, 2));
 
   const placedAt = new Date().toISOString();
 
   const res = await fetch(`${API_BASE_URL}/api/orders`, {
-    method: "POST",
+    method : "POST",
     headers: {
-      "Content-Type": "application/json",
+      "Content-Type" : "application/json",
       "Authorization": `Bearer ${token}`
     },
     body: JSON.stringify(payload)
   });
 
-  const result = await res.json();
-  result._placedAt = placedAt; // inject timestamp for polling
+  const result     = await res.json();
+  result._placedAt = placedAt;
   return result;
 }
 
 
-function askQuestion(query) {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise(resolve => rl.question(query, ans => {
-    rl.close();
-    resolve(ans.trim().toLowerCase());
-  }));
-}
-
+// ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
-  console.log("\n🚀 STARTING API MARKET TRADE EXECUTION\n");
+  console.log("\n🚀 AUTO MARKET SELL AT BEST BID — starting...\n");
 
-  const choice = await askQuestion("Do you want to place a 'buy', 'sell', or 'both' order? ");
-  if (!['buy', 'sell', 'both'].includes(choice)) {
-    console.log("Invalid choice. Exiting.");
+  // 1. Fetch best bid quantity from orderbook (auto, no console prompt)
+  const quantity = await getBestBidQuantity();
+  if (!quantity) {
+    console.log("❌ No bid available. Exiting.");
     return;
   }
 
-  const quantityStr = await askQuestion("Enter quantity (e.g. 100 for buy NUSD, or 0.01 for sell WETH): ");
-
+  // 2. Setup seller wallet
   const provider = new ethers.JsonRpcProvider(RPC_URL);
-  const buyer  = new ethers.Wallet(process.env.PRIVATE_KEY_1, provider);
-  const seller = new ethers.Wallet(process.env.PRIVATE_KEY_2, provider);
+  const seller   = new ethers.Wallet(process.env.PRIVATE_KEY, provider);
+  console.log("\n👤 Seller Wallet:", seller.address);
 
-  let buyerToken, sellerToken;
+  // 3. Auth + approve WETH
+  const sellerToken = await authenticateWallet(seller);
+  await approve(WETH, seller);
 
-  if (choice === 'buy' || choice === 'both') {
-    console.log("👤 Buyer Wallet:", buyer.address);
-    buyerToken = await authenticateWallet(buyer);
-    await approve(NUSD, buyer);
-  }
+  // 4. Place MARKET SELL order
+  console.log("\n⚡ Submitting Market Sell order...");
+  const sellRes = await submitMarketSell(seller, sellerToken, quantity);
+  console.log("\nSell Order Response:", sellRes);
 
-  if (choice === 'sell' || choice === 'both') {
-    console.log("👤 Seller Wallet:", seller.address);
-    sellerToken = await authenticateWallet(seller);
-    await approve(WETH, seller);
-  }
-
-  console.log("\n⚡ Submitting Market Orders...");
-
-  if (choice === 'buy') {
-    const buyRes = await submitMarketOrder(buyer, buyerToken, "buy", quantityStr);
-    console.log("\nBuy Order Response:", buyRes);
-    const txHash = await waitForTxHashFromTrades(buyerToken, "buy", buyRes._placedAt, "BUY");
-    console.log("\n🔗 Buy txHash:", txHash);
-  }
-
-  else if (choice === 'sell') {
-    const sellRes = await submitMarketOrder(seller, sellerToken, "sell", quantityStr);
-    console.log("\nSell Order Response:", sellRes);
-    const txHash = await waitForTxHashFromTrades(sellerToken, "sell", sellRes._placedAt, "SELL");
-    console.log("\n🔗 Sell txHash:", txHash);
-  }
-
-  else if (choice === 'both') {
-    // Submit simultaneously for best match
-    const [buyRes, sellRes] = await Promise.all([
-      submitMarketOrder(buyer,  buyerToken,  "buy",  quantityStr),
-      submitMarketOrder(seller, sellerToken, "sell", quantityStr)
-    ]);
-
-    console.log("\nBuy Order Response:",  buyRes);
-    console.log("\nSell Order Response:", sellRes);
-
-    // Poll both in parallel
-    const [buyTxHash, sellTxHash] = await Promise.all([
-      waitForTxHashFromTrades(buyerToken,  "buy",  buyRes._placedAt,  "BUY"),
-      waitForTxHashFromTrades(sellerToken, "sell", sellRes._placedAt, "SELL")
-    ]);
-
-    console.log("\n🔗 Buy  txHash:", buyTxHash);
-    console.log("🔗 Sell txHash:", sellTxHash);
-  }
+  // 5. Poll for txHash
+  const txHash = await waitForTxHashFromTrades(sellerToken, "sell", sellRes._placedAt, "SELL");
+  console.log("\n🔗 Sell txHash:", txHash ?? "not found");
 
   console.log("\n🎉 Finished.");
 }
